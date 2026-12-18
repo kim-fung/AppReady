@@ -3,21 +3,226 @@ Evidence-backed compatibility testing for AI agents using applications.
 
 ## Local use
 
-Use the approved Windows setup in [Windows CI example](#windows-ci-example).
-Run its `--preflight-only` command before the following standalone live examples
-and keep the same approved environment for the fixture server and CLI commands.
-Metadata checks do not prove launch readiness. If preflight refuses the
-environment, stop and have the setup owner verify the worker.
+Start with the [Windows quickstart](#windows-quickstart) for pinned setup,
+read-only inspection, comparison, and the guarded fixture proof.
 
-```shell
-node fixtures/server.ts
-node src/cli.ts inspect "<printed clear URL>"
-node src/cli.ts compare
+## Windows quickstart
+
+### 1. Start clean
+
+Work from the root of a fresh trusted checkout on a qualified local fixed
+drive. This requires a clean checkout, not a fresh Windows installation. Use
+the in-box Windows PowerShell under its existing execution policy, normal
+temporary-directory permissions for the native helper, a trusted stable Node
+`>=24.12.0 <25` (with `npm.cmd` supporting `ci`), and a host that can run the
+pinned Windows x64 Chromium headless shell with its sandbox enabled. The x64
+shell has been exercised on an ARM64 Windows host; this does not establish
+support for every Windows host.
+
+Start without `node_modules`, project `.npmrc`, AppReady configuration, or
+inherited browser-cache selection or approval. Use an owner-provided clean
+process environment. The guards refuse inherited `NODE_*` startup settings
+and settings such as `OPENSSL_CONF`, `OPENSSL_CONF_INCLUDE`, `SSL_CERT_FILE`,
+`SSL_CERT_DIR`, `UV_THREADPOOL_SIZE`, `PLAYWRIGHT_HOST_PLATFORM_OVERRIDE`,
+`DEBUG`, `DEBUG_FILE`, `PWDEBUG`, `PWDEBUGIMPL`, and `SELENIUM_REMOTE_URL`.
+Do not inherit npm/feed/proxy/trust overrides or Playwright platform, download,
+skip, remote, or cache settings, including the `npm_config_` and
+`npm_package_config_` aliases for Playwright settings. `-NoProfile` does not
+clear inherited variables. Stop if the environment is not approved; do not
+change machine settings or relax a guard.
+
+Have the setup owner supply two different new, empty cache directories and the
+two existing trusted npm configuration files. All four must be canonical
+absolute paths on a local fixed drive outside the checkout, with no links or
+reparse points in the path. Do not copy config files into the repo or print
+their contents, credentials, or credentialed URLs. **Before making a network
+request**, have the owner confirm that this configuration resolves the locked
+packages from the approved feed and that the pinned Playwright CLI will use its
+official browser download route without overrides. Run each block in order in
+the same PowerShell session; stop on the first error.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$npmCache = Read-Host 'New empty npm cache path from setup owner'
+$browserCache = Read-Host 'New empty browser cache path from setup owner'
+$approvedUserConfig = Read-Host 'Existing approved npm user config path'
+$approvedGlobalConfig = Read-Host 'Existing approved npm global config path'
+
+function Assert-LocalPath([string]$path, [bool]$directory) {
+    if ($path -notmatch '^[A-Za-z]:\\' -or [IO.Path]::GetFullPath($path) -ne $path) {
+        throw 'A canonical absolute Windows path is required.'
+    }
+    if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($path)).DriveType -ne 'Fixed') {
+        throw 'A local fixed drive is required.'
+    }
+    $item = Get-Item -LiteralPath $path -Force
+    if ($item.PSIsContainer -ne $directory -or $item.FullName -ne $path) {
+        throw 'Unexpected path or item type.'
+    }
+    while ($null -ne $item) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Redirected paths are not supported.'
+        }
+        if ($item.PSIsContainer) { $item = $item.Parent } else { $item = $item.Directory }
+    }
+}
+
+$checkout = (Get-Item -LiteralPath .).FullName
+Assert-LocalPath $checkout $true
+if ((Test-Path -LiteralPath .npmrc) -or (Test-Path -LiteralPath node_modules)) {
+    throw 'Start without project npm configuration or installed modules.'
+}
+foreach ($directory in @($npmCache, $browserCache)) {
+    Assert-LocalPath $directory $true
+    if (@(Get-ChildItem -LiteralPath $directory -Force).Count) { throw 'Cache must be empty.' }
+}
+Assert-LocalPath $approvedUserConfig $false
+Assert-LocalPath $approvedGlobalConfig $false
+foreach ($path in @($npmCache, $browserCache, $approvedUserConfig, $approvedGlobalConfig)) {
+    if ($path -eq $checkout -or $path.StartsWith("$checkout\", [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Keep provisioning paths outside the checkout.'
+    }
+}
+if ($npmCache -eq $browserCache) { throw 'Use separate npm and browser caches.' }
 ```
 
-Keep the fixture server running in one terminal while inspecting its URL from
-another. `compare` starts and stops its own loopback server and leads with the
-observed Create button name difference.
+### 2. Restore the reviewed packages and select the official shell
+
+`npm ci` uses the lock's integrity pins without running package scripts.
+Check the reviewed, LF-normalized lock digest before and after restoring, and
+make sure the file bytes did not change.
+
+```powershell
+function Assert-ReviewedLock {
+    $lock = Join-Path $checkout 'package-lock.json'
+    Assert-LocalPath $lock $false
+    $text = (Get-Content -LiteralPath $lock -Raw -Encoding UTF8).Replace("`r`n", "`n")
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))).Replace('-', '') }
+    finally { $sha.Dispose() }
+    if ($digest -ne 'e636fc2fbfa08179cfed4d5601be4a15fedb9780cc3208f083d024828401c91c') {
+        throw 'The reviewed lockfile is required.'
+    }
+}
+Assert-ReviewedLock
+$lockBytes = (Get-FileHash -LiteralPath package-lock.json -Algorithm SHA256).Hash
+npm.cmd ci --ignore-scripts --no-audit --no-fund --cache "$npmCache" --userconfig "$approvedUserConfig" --globalconfig "$approvedGlobalConfig"
+if ($LASTEXITCODE -ne 0) { throw 'Locked npm restore failed; stop setup.' }
+Assert-ReviewedLock
+if ((Get-FileHash -LiteralPath package-lock.json -Algorithm SHA256).Hash -ne $lockBytes) {
+    throw 'Lockfile bytes changed.'
+}
+
+foreach ($name in @('playwright', 'playwright-core')) {
+    $manifest = Join-Path $checkout "node_modules\$name\package.json"
+    Assert-LocalPath $manifest $false
+    $package = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+    if ($package.name -cne $name -or $package.version -cne '1.65.2') {
+        throw 'Unexpected Playwright package.'
+    }
+}
+$registry = Join-Path $checkout 'node_modules\playwright-core\browsers.json'
+Assert-LocalPath $registry $false
+$metadata = Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json
+$shell = @($metadata.browsers | Where-Object { $_.name -ceq 'chromium-headless-shell' })
+if ($shell.Count -ne 1 -or $shell[0].revision -cne '1255' -or
+    $shell[0].browserVersion -cne '159.0.8154.6' -or $shell[0].revisionOverrides.win64) {
+    throw 'Unexpected Chromium headless shell pin or Windows x64 revision override.'
+}
+Assert-LocalPath (Join-Path $checkout 'node_modules\playwright\cli.js') $false
+$env:PLAYWRIGHT_BROWSERS_PATH = $browserCache
+node .\node_modules\playwright\cli.js install chromium --only-shell
+if ($LASTEXITCODE -ne 0) { throw 'Official Chromium install failed; stop setup.' }
+```
+
+Stop on missing, malformed, redirected, or mismatched inputs. Do not fall back
+to a global package, another feed or CDN, a different browser or channel, or
+an existing cache. Download and cache selection are not approval.
+
+### 3. Verify the actual executable, then run metadata preflight
+
+The setup owner must supply the independently approved SHA-256 for the exact
+Windows x64 file. Do not use the digest of the downloaded file itself as the
+expected value. The owner must confirm the match before you grant process-only
+approval to the same selected cache.
+
+```powershell
+$approvedSha256 = Read-Host 'Independently approved SHA-256 for the Windows x64 executable'
+if ($approvedSha256 -notmatch '\A[0-9A-Fa-f]{64}\z') { throw 'Approved browser digest required.' }
+$exe = Join-Path $browserCache 'chromium_headless_shell-1255\chrome-headless-shell-win64\chrome-headless-shell.exe'
+Assert-LocalPath $exe $false
+$actualSha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256 -ErrorAction Stop).Hash
+if ($actualSha256 -ne $approvedSha256) { throw 'Selected executable digest does not match approval.' }
+$env:APPREADY_APPROVED_BROWSER_CACHE = $env:PLAYWRIGHT_BROWSERS_PATH
+
+powershell.exe -NoProfile -NonInteractive -File ./examples/ci/workflow-fixtures.ps1 --preflight-only
+if ($LASTEXITCODE -ne 0) { throw 'Metadata preflight refused this setup.' }
+```
+
+Require `Approved local runtime metadata match`. If it is absent, stop even
+at exit `0`. Preflight does not launch a browser or prove browser readiness.
+Keep the approved cache unchanged; if it is replaced, provision and approve it
+again. Keep both cache variables process-scoped and use the same approved
+environment in both terminals for the next step.
+
+### 4. Inspect, compare, and prove the bundled workflow
+
+In the first terminal, from the checkout root, start the fixture server:
+
+```powershell
+node fixtures/server.ts
+if ($LASTEXITCODE -ne 0) { throw 'Fixture server failed.' }
+```
+
+While it runs, require the printed `/clear` and `/impaired` URLs on the same
+`http://127.0.0.1:<port>` origin. Stop if the server exits before readiness,
+the URLs are missing, or the origin is wrong. In the other approved terminal,
+also from the checkout root, use the actual printed clear URL:
+
+```powershell
+$clearUrl = Read-Host 'Paste the printed clear loopback URL'
+if ($clearUrl -notmatch '\Ahttp://127\.0\.0\.1:[1-9][0-9]{0,4}/clear\z' -or ([Uri]$clearUrl).Port -gt 65535) {
+    throw 'Use the actual printed clear loopback URL.'
+}
+node src/cli.ts inspect "$clearUrl"
+if ($LASTEXITCODE -ne 0) { throw 'Read-only inspection failed.' }
+```
+
+Require `Observed main-document semantics`, `textbox name="Item name"`, and
+`button name="Create"`. Press Ctrl+C in the fixture terminal and confirm the
+server exits, also on failure. Only after a successful inspection and teardown,
+run the comparison, which owns its own loopback listener:
+
+```powershell
+node src/cli.ts compare
+if ($LASTEXITCODE -ne 0) { throw 'Fixture comparison failed.' }
+```
+
+Require the leading `Difference: the Create button has no accessible name in impaired.`,
+then `Clear: button name="Create"`, `Impaired: button no accessible name`, and
+`Workflow not run.` If any expected evidence is missing, stop. Finally, run the
+existing guarded proof without redirecting raw output:
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -File ./examples/ci/workflow-fixtures.ps1
+if ($LASTEXITCODE -ne 0) { throw 'Guarded fixture proof failed.' }
+```
+
+Require `AppReady fixture proof: clear pass (0); impaired readiness (1).` The
+wrapper uses the same unchanged `fixtures/create-and-confirm.json` on both
+fixtures. Clear must observe the exact visible `Synthetic workflow item`
+confirmation. Impaired must report a missing exact button name at step 2
+(`click`), with zero matches and one unnamed button as an advisory, not a
+fallback. The wrapper checks both reports and teardown before printing success.
+
+| Result | What it means |
+|---|---|
+| Restore or install fails, digest cannot be approved, or metadata preflight refuses | Setup stop. Ask the setup owner to check the prerequisites and approved inputs. |
+| Metadata passes | Metadata only, not a sandboxed browser launch or a readiness result. |
+| Inspect or compare fails or lacks the expected evidence | Operational failure, not a workflow finding. |
+| Standalone schema-version-1 `pass` / exit `0`, or `readiness` / exit `1` | Clear must have exact confirmation; only the expected step-2 evidence counts as the impaired finding. |
+| Standalone `config-error` / exit `2` or `runner-error` / exit `2` | Invalid inputs or an operational error, with no readiness evidence. An early OS or Node failure may have no managed report. |
+| Wrapper exit `1` or missing success line | The proof failed. This is not the impaired child's exit `1`. |
 
 ## Replay a local workflow
 
@@ -182,6 +387,9 @@ uniquely. `unavailable-confirmation` with `exact-visible-text` and
 not diagnoses of what happened outside the recorded step.
 
 ## Windows CI example
+
+For an approved local provision and replay, see the
+[Windows quickstart](#windows-quickstart).
 
 Use an approved Windows worker with a qualifying local checkout on a fixed drive,
 the in-box Windows PowerShell, and normal temporary-directory permissions for
