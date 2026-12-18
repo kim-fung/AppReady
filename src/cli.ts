@@ -1,0 +1,122 @@
+import { capturePage } from "./capture.ts";
+import { compareFixtures, ComparisonError } from "./compare.ts";
+import type { Comparison, ComparisonSide } from "./compare.ts";
+import { quoteName, SCOPE_NOTE } from "./evidence.ts";
+import type { Observation } from "./evidence.ts";
+
+export function parseInspectUrl(input: unknown): URL {
+  if (typeof input !== "string" || input.trim() !== input || /[\u0000-\u001f\u007f]/u.test(input)) {
+    throw new Error("Expected an explicit HTTP(S) URL");
+  }
+  // WHATWG parsing repairs extra slashes and treats backslashes like slashes
+  // before the query/fragment. Require the raw document target to be explicit.
+  const authority = /^https?:\/\/([^/?#\\]+)(?=[/?#]|$)/i.exec(input)?.[1];
+  if (!authority || input.split(/[?#]/u, 1)[0].includes("\\")) {
+    throw new Error("Expected an explicit HTTP(S) URL");
+  }
+  const target = new URL(input);
+  if ((target.protocol !== "http:" && target.protocol !== "https:") || !target.hostname) {
+    throw new Error("Expected an explicit HTTP(S) URL");
+  }
+  if (authority.includes("@") || target.username || target.password) throw new Error("URL credentials are not allowed");
+  return target;
+}
+
+export function renderInspect(observation: Observation): string {
+  if (!observation.nodes.length) return `No selected main-document semantics observed\n${SCOPE_NOTE}\n`;
+  const lines = observation.nodes.map(({ role, name, states }) => {
+    const named = name === "" ? "no accessible name" : `name=${quoteName(name)}`;
+    const properties = Object.entries(states).map(([key, value]) => ` ${key}=${value}`).join("");
+    return `${role} ${named}${properties}`;
+  });
+  return ["Observed main-document semantics", ...lines, SCOPE_NOTE, ""].join("\n");
+}
+
+export function renderCompare(comparison: Comparison): string {
+  const lead = {
+    "create-name-missing": "Difference: the Create button has no accessible name in impaired.",
+    equal: "No Create name contrast observed.",
+    different: "Difference: observed button names differ outside the expected Create contrast.",
+  }[comparison.kind];
+  const format = ({ role, name }: ComparisonSide) =>
+    `${role} ${name === "" ? "no accessible name" : `name=${quoteName(name)}`}`;
+  return [
+    lead, `Clear: ${format(comparison.clear)}`, `Impaired: ${format(comparison.impaired)}`,
+    SCOPE_NOTE, "Workflow not run.", "",
+  ].join("\n");
+}
+
+interface CliOptions {
+  stdout?: (text: string) => void;
+  stderr?: (text: string) => void;
+  signal?: AbortSignal;
+  compare?: typeof compareFixtures;
+}
+
+export async function runCli(args: string[], options: CliOptions = {}): Promise<number> {
+  const stdout = options.stdout ?? ((text) => process.stdout.write(text));
+  const stderr = options.stderr ?? ((text) => process.stderr.write(text));
+  if (args[0] === "compare") {
+    if (args.length !== 1) {
+      stderr("compare: invalid arguments\n");
+      return 1;
+    }
+    let rendered: string;
+    try {
+      rendered = renderCompare(await (options.compare ?? compareFixtures)({ signal: options.signal }));
+      if (options.signal?.aborted) throw new ComparisonError("interrupted");
+    } catch (error) {
+      const diagnostic = options.signal?.aborted ? "interrupted" :
+        error instanceof ComparisonError ? error.diagnostic : "observation unavailable";
+      stderr(`compare: ${diagnostic}\n`);
+      return 1;
+    }
+    stdout(rendered);
+    return 0;
+  }
+  let target: URL;
+  try {
+    if (args.length !== 2 || args[0] !== "inspect") throw new Error("Invalid inspect arguments");
+    target = parseInspectUrl(args[1]);
+  } catch {
+    stderr("inspect: invalid target\n");
+    return 1;
+  }
+  let rendered: string;
+  try {
+    rendered = renderInspect(await capturePage(target, { signal: options.signal }));
+  } catch {
+    stderr("inspect: observation unavailable\n");
+    return 1;
+  }
+  stdout(rendered);
+  return 0;
+}
+
+async function main(): Promise<number> {
+  // Playwright can configure raw logging while it is being imported. Keep the
+  // static import graph Playwright-free; even invalid commands must pass here first.
+  const diagnostics = ["DEBUG", "DEBUG_FILE", "NODE_DEBUG", ...["PWDEBUG", "PWDEBUGIMPL"].flatMap((key) => [
+    key, `npm_config_${key.toLowerCase()}`, `npm_package_config_${key.toLowerCase()}`,
+  ])];
+  if (diagnostics.some((key) => process.env[key])) {
+    process.stderr.write("appready: inherited diagnostics are not supported\n");
+    return 1;
+  }
+  if (process.env.SELENIUM_REMOTE_URL) {
+    process.stderr.write("appready: remote Chromium is not supported\n");
+    return 1;
+  }
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  try {
+    return await runCli(process.argv.slice(2), { signal: controller.signal });
+  } finally {
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
+  }
+}
+
+if (import.meta.main) process.exitCode = await main();
