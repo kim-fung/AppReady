@@ -395,6 +395,9 @@ This recipe was verified on an approved same-host local Windows provision only.
 It was not run in hosted CI, in Azure Pipelines, or on a separate runner.
 For local provisioning and executable approval, see the [Windows quickstart](#windows-quickstart).
 
+For an independent replay and a shareable evidence record, use the
+[Windows verification runbook](examples/ci/README.md).
+
 Use an approved Windows worker with a qualifying local checkout on a fixed drive,
 the in-box Windows PowerShell, and normal temporary-directory permissions for
 the native file helper. Have the setup owner provision Node `>=24.12.0 <25`,
