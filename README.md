@@ -162,12 +162,15 @@ if ($LASTEXITCODE -ne 0) { throw 'Metadata preflight refused this setup.' }
 Require `Approved local runtime metadata match`. If it is absent, stop even
 at exit `0`. Preflight does not launch a browser or prove browser readiness.
 Keep the approved cache unchanged; if it is replaced, provision and approve it
-again. Keep both cache variables process-scoped and use the same approved
-environment in both terminals for the next step.
+again. Keep this verified PowerShell session open for every browser-running
+command below. The cache variables are process-scoped; a separately opened
+terminal does not inherit them.
 
 ### 4. Inspect, compare, and prove the bundled workflow
 
-In the first terminal, from the checkout root, start the fixture server:
+Open a second terminal at the same checkout root and use it only for the
+fixture server. It needs the trusted Node runtime but no browser cache
+variables because it does not launch Chromium:
 
 ```powershell
 node fixtures/server.ts
@@ -176,8 +179,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Fixture server failed.' }
 
 While it runs, require the printed `/clear` and `/impaired` URLs on the same
 `http://127.0.0.1:<port>` origin. Stop if the server exits before readiness,
-the URLs are missing, or the origin is wrong. In the other approved terminal,
-also from the checkout root, use the actual printed clear URL:
+the URLs are missing, or the origin is wrong. Back in the verified PowerShell
+session, use the actual printed clear URL:
 
 ```powershell
 $clearUrl = Read-Host 'Paste the printed clear loopback URL'
