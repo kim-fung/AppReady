@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "steps": [
+    { "action": "fill", "name": "Item name", "value": "Synthetic workflow item" },
+    { "action": "click", "name": "Create" },
+    { "action": "assertText", "text": "Synthetic workflow item" }
+  ]
+}

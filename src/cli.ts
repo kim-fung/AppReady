@@ -1,8 +1,10 @@
-import { capturePage } from "./capture.ts";
+import { capturePage, runWorkflow } from "./capture.ts";
 import { compareFixtures, ComparisonError } from "./compare.ts";
 import type { Comparison, ComparisonSide } from "./compare.ts";
 import { quoteName, SCOPE_NOTE } from "./evidence.ts";
 import type { Observation } from "./evidence.ts";
+import { readWorkflowDeclaration, WorkflowAdmissionError } from "./workflow.ts";
+import type { WorkflowResult } from "./workflow.ts";
 
 export function parseInspectUrl(input: unknown): URL {
   if (typeof input !== "string" || input.trim() !== input || /[\u0000-\u001f\u007f]/u.test(input)) {
@@ -46,6 +48,71 @@ export function renderCompare(comparison: Comparison): string {
   ].join("\n");
 }
 
+function renderWorkflowResult(result: WorkflowResult): string {
+  switch (result.kind) {
+    case "pass":
+      return "Workflow passed: exact visible confirmation observed for this declaration and environment.\n";
+    case "config-error":
+      return `workflow: configuration error; ${{
+        target: "supply one authorized HTTP(S) URL and one relative local declaration path.",
+        file: "use a relative path to a readable UTF-8 file of at most 16 KiB beneath the current directory on a verified Windows local drive.",
+        schema: "correct the version-1 declaration and step schema.",
+      }[result.reason]}\n`;
+    case "runner-error":
+      return `workflow: runner error; ${{
+        interrupted: "interrupted.",
+        scope: "page or intercepted request left the declared scope.",
+        transport: "browser or transport unavailable.",
+        action: "action or observation unavailable.",
+        credentials: "browser credential policy could not be preserved.",
+        response: "buffered replay response unavailable or unsupported.",
+        deadline: "work deadline exceeded.",
+        cleanup: "browser cleanup could not be confirmed.",
+        unavailable: "browser operation, scope, or cleanup unavailable.",
+      }[result.reason]}${result.cleanupUnconfirmed ? " Browser cleanup could not be confirmed." : ""}\n`;
+    case "readiness": {
+      const remedy = {
+        "name-button": "Expose the visible label to accessibility APIs as the button's accessible name. Remove hiding from the label text or supply an equivalent name.",
+        "name-textbox": "Give the textbox the exact accessible name required by the declaration.",
+        "use-native-textbox": "Supply a supported native textbox with the exact accessible name.",
+        "disambiguate-control": "Give the intended control a distinct accessible name and declare that name.",
+        "show-confirmation": "Show one visible confirmation with the exact declared text after completion.",
+      }[result.remedy];
+      const observed = {
+        zero: "zero exact matches", multiple: "multiple exact matches",
+      }[result.observed];
+      if (result.action === "assertText") {
+        return `Workflow finding: step ${result.step} (assertText): exact visible confirmation unavailable; ${observed}. ${remedy}\n`;
+      }
+      const criterion = result.criterion === "supported-native-textbox"
+        ? "supported native textbox with exact accessible name" : "exact accessible name";
+      const reason = result.reason === "missing-control" ? "missing control" : "ambiguous control";
+      const advisory = result.oneUnnamedButton ? " Independently observed one unnamed main-document button." : "";
+      return `Workflow finding: step ${result.step} (${result.action}): ${result.role}, ${criterion}; ${observed} (${reason}).${advisory} ${remedy}\n`;
+    }
+  }
+}
+
+async function workflowCommand(args: string[], signal?: AbortSignal): Promise<WorkflowResult> {
+  if (signal?.aborted) return { kind: "runner-error", reason: "interrupted" };
+  let target: URL;
+  try {
+    if (args.length !== 3) return { kind: "config-error", reason: "target" };
+    target = parseInspectUrl(args[1]);
+  } catch {
+    return { kind: "config-error", reason: "target" };
+  }
+  try {
+    const declaration = await readWorkflowDeclaration(args[2], { signal });
+    signal?.throwIfAborted();
+    return await runWorkflow(target, declaration, { signal });
+  } catch (error) {
+    if (signal?.aborted) return { kind: "runner-error", reason: "interrupted" };
+    if (error instanceof WorkflowAdmissionError) return { kind: "config-error", reason: error.reason };
+    return { kind: "runner-error", reason: "unavailable" };
+  }
+}
+
 interface CliOptions {
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
@@ -56,6 +123,18 @@ interface CliOptions {
 export async function runCli(args: string[], options: CliOptions = {}): Promise<number> {
   const stdout = options.stdout ?? ((text) => process.stdout.write(text));
   const stderr = options.stderr ?? ((text) => process.stderr.write(text));
+  if (args[0] === "workflow") {
+    const candidate = await workflowCommand(args, options.signal);
+    const result = options.signal?.aborted && candidate.kind !== "runner-error"
+      ? { kind: "runner-error", reason: "interrupted" } as const : candidate;
+    const report = renderWorkflowResult(result);
+    if (result.kind === "config-error" || result.kind === "runner-error") {
+      stderr(report);
+      return 1;
+    }
+    stdout(report);
+    return result.kind === "pass" ? 0 : 1;
+  }
   if (args[0] === "compare") {
     if (args.length !== 1) {
       stderr("compare: invalid arguments\n");

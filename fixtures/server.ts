@@ -72,8 +72,11 @@ function handleFixtureRequest(request: IncomingMessage, response: ServerResponse
   }
 }
 
-export async function startFixtureServer(): Promise<FixtureServer> {
+export async function startFixtureServer(
+  observeRequest?: (method: string | undefined, url: string | undefined, host: string | undefined) => void,
+): Promise<FixtureServer> {
   const server = createServer((request, response) => {
+    observeRequest?.(request.method, request.url, request.headers.host);
     const address = server.address();
     if (!address || typeof address === "string") {
       response.writeHead(503).end();
