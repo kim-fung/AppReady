@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "steps": [
+    { "action": "fill", "name": "Handoff note", "value": "Demo checklist complete; ready for review." },
+    { "action": "click", "name": "Queue for review" },
+    { "action": "assertText", "text": "Release queued for review." }
+  ]
+}
