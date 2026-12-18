@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 
 try {
-    if ($args.Count -gt 1 -or ($args.Count -eq 1 -and $args[0] -cne '--preflight-only')) {
+    if ($args.Count -gt 1 -or ($args.Count -eq 1 -and $args[0] -cnotin @('--preflight-only', '--check-runner-error'))) {
         throw 'Invalid arguments'
     }
 

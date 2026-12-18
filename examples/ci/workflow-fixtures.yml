@@ -4,3 +4,8 @@ steps:
       exit $LASTEXITCODE
     workingDirectory: $(Build.SourcesDirectory)
     displayName: Verify AppReady's bundled workflow contrast
+  - powershell: |
+      powershell.exe -NoProfile -NonInteractive -File ./examples/ci/workflow-fixtures.ps1 --check-runner-error
+      exit $LASTEXITCODE
+    workingDirectory: $(Build.SourcesDirectory)
+    displayName: Verify AppReady's guarded runner-error drill

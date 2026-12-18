@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -100,6 +101,10 @@ const expected = {
       },
     },
   },
+  runnerError: {
+    status: 2,
+    report: { schemaVersion: 1, outcome: { kind: "runner-error", reason: "scope" } },
+  },
 } as const;
 
 interface ChildResult {
@@ -120,9 +125,21 @@ export function verifyFixtureResult(fixture: keyof typeof expected, result: Chil
     throw new Error(failure);
   }
   requireProof(`${JSON.stringify(parsed)}\n` === result.stdout && isDeepStrictEqual(parsed, report));
+  if (fixture === "runnerError") requireProof(result.stdout === `${JSON.stringify(report)}\n`);
 }
 
 const exec = promisify(execFile);
+
+async function runWorkflowChild(target: string): Promise<ChildResult> {
+  return exec(process.execPath, ["src/cli.ts", "workflow", "--json", target, declaration], {
+    cwd: root, encoding: "utf8", timeout: 35_000, maxBuffer: 32 * 1024, windowsHide: true,
+  }).then(
+    ({ stdout, stderr }) => ({ status: 0, stdout, stderr }),
+    (error: Omit<NodeJS.ErrnoException, "code"> &
+      { code?: string | number; signal?: string; killed?: boolean; stdout: string; stderr: string }) =>
+      ({ status: error.code, stdout: error.stdout, stderr: error.stderr, signal: error.signal, killed: error.killed }),
+  );
+}
 
 async function proveFixtures(): Promise<void> {
   const file = join(root, declaration);
@@ -131,15 +148,7 @@ async function proveFixtures(): Promise<void> {
   const fixture = await startFixtureServer();
   try {
     for (const name of ["clear", "impaired"] as const) {
-      const result = await exec(process.execPath, ["src/cli.ts", "workflow", "--json", `${fixture.origin}/${name}`, declaration], {
-        cwd: root, encoding: "utf8", timeout: 35_000, maxBuffer: 32 * 1024, windowsHide: true,
-      }).then(
-        ({ stdout, stderr }) => ({ status: 0, stdout, stderr }),
-        (error: Omit<NodeJS.ErrnoException, "code"> &
-          { code?: string | number; signal?: string; killed?: boolean; stdout: string; stderr: string }) =>
-          ({ status: error.code, stdout: error.stdout, stderr: error.stderr, signal: error.signal, killed: error.killed }),
-      );
-      verifyFixtureResult(name, result);
+      verifyFixtureResult(name, await runWorkflowChild(`${fixture.origin}/${name}`));
     }
   } finally {
     await fixture.close();
@@ -147,16 +156,66 @@ async function proveFixtures(): Promise<void> {
   requireProof(before.equals(await readFile(file)));
 }
 
+async function proveRunnerError(): Promise<void> {
+  const file = join(root, declaration);
+  const before = await readFile(file);
+  let host: string | undefined;
+  let requests = 0;
+  let completedRedirects = 0;
+  const server = createServer((request, response) => {
+    requests++;
+    if (!host || request.headers.host !== host) {
+      response.writeHead(400).end();
+    } else if (request.method !== "GET") {
+      response.writeHead(405, { Allow: "GET" }).end();
+    } else if (request.url === "/start") {
+      response.once("finish", () => { completedRedirects++; });
+      response.writeHead(302, { Location: "/maintenance" }).end();
+    } else if (request.url === "/maintenance") {
+      response.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" }).end("Maintenance");
+    } else {
+      response.writeHead(404).end();
+    }
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  try {
+    const address = server.address();
+    requireProof(address && typeof address !== "string" && address.family === "IPv4" &&
+      address.address === "127.0.0.1" && Number.isInteger(address.port) && address.port > 0 && address.port <= 65535);
+    host = `127.0.0.1:${address.port}`;
+    verifyFixtureResult("runnerError", await runWorkflowChild(`http://${host}/start`));
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve());
+      server.closeAllConnections();
+    });
+  }
+  // Any follow, retry or other request would make the total greater than one.
+  requireProof(requests === 1 && completedRedirects === 1 && before.equals(await readFile(file)));
+}
+
 async function main(args: string[]): Promise<void> {
-  requireProof(args.length === 0 || (args.length === 1 && args[0] === "--preflight-only"));
+  const mode = args[0];
+  requireProof(args.length === 0 || (args.length === 1 && (mode === "--preflight-only" || mode === "--check-runner-error")));
   verifyRuntime(root, {
     platform: process.platform, nodeVersion: process.versions.node, env: process.env, home: homedir,
     realpath: realpathSync.native, isDirectory: (path) => statSync(path).isDirectory(), isFile: (path) => statSync(path).isFile(),
     readText: (path) => readFileSync(path, "utf8"),
     resolvePackage: (owner, name) => createRequire(owner).resolve(name),
   });
-  if (args.length === 1) {
+  if (mode === "--preflight-only") {
     process.stdout.write("Approved local runtime metadata match\n");
+    return;
+  }
+  if (mode === "--check-runner-error") {
+    await proveRunnerError();
+    process.stdout.write("AppReady runner-error drill: expected runner-error (2), scope; not a readiness finding.\n");
     return;
   }
   await proveFixtures();

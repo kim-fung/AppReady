@@ -12,10 +12,13 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const declaration = "fixtures/create-and-confirm.json";
 const passRecord = '{"schemaVersion":1,"outcome":{"kind":"pass","evidence":{"criterion":"exact-visible-text"}}}\n';
 const impairedRecord = '{"schemaVersion":1,"outcome":{"kind":"readiness","reason":"missing-control","remedy":"name-button","evidence":{"step":2,"action":"click","role":"button","criterion":"exact-accessible-name","observed":"zero","oneUnnamedButton":true}}}\n';
+const runnerErrorRecord = '{"schemaVersion":1,"outcome":{"kind":"runner-error","reason":"scope"}}\n';
 const proofEntry = "./examples/ci/workflow-fixtures.ps1";
 const tsEntry = "./examples/ci/workflow-fixtures.ts";
 const parentArgs = ["-NoProfile", "-NonInteractive", "-File", proofEntry];
 const proofCommand = `powershell.exe ${parentArgs.join(" ")}`;
+const drillFlag = "--check-runner-error";
+const drillCommand = `${proofCommand} ${drillFlag}`;
 const proofLine = "AppReady fixture proof: clear pass (0); impaired readiness (1).\n";
 const metadataLine = "Approved local runtime metadata match\n";
 const refusal = "AppReady fixture proof failed.\n";
@@ -64,7 +67,14 @@ test("example rejects setup and unexpected child results", { timeout: 30_000 }, 
   ]) {
     assert.deepEqual(await child("powershell.exe", [...parentArgs, "--preflight-only"], settings), expectedRefusal);
   }
-  assert.deepEqual(await child("powershell.exe", [...parentArgs, "--unknown"]), expectedRefusal);
+  for (const flags of [
+    ["--preflight-only", drillFlag], [drillFlag, drillFlag], ["--CHECK-RUNNER-ERROR"], ["--unknown"],
+  ]) {
+    assert.deepEqual(await child("powershell.exe", [...parentArgs, ...flags]), expectedRefusal);
+    assert.deepEqual(await child(process.execPath, [tsEntry, ...flags]), expectedRefusal);
+  }
+  assert.deepEqual(await child("powershell.exe", [...parentArgs, drillFlag],
+    { NODE_OPTIONS: "--appready-unused-option" }), expectedRefusal);
   assert.deepEqual(await child(process.execPath, [tsEntry, "--preflight-only"],
     { PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: "win64" }), expectedRefusal);
   assert.deepEqual(await child("powershell.exe", [...parentArgs, "--preflight-only"],
@@ -76,6 +86,30 @@ test("example rejects setup and unexpected child results", { timeout: 30_000 }, 
   const { verifyFixtureResult } = await import("../examples/ci/workflow-fixtures.ts");
   const clear = { status: 0, stdout: passRecord, stderr: "" };
   const impaired = { status: 1, stdout: impairedRecord, stderr: "" };
+  const runnerError = { status: 2, stdout: runnerErrorRecord, stderr: "" };
+  assert.doesNotThrow(() => verifyFixtureResult("runnerError", runnerError),
+    "the exact status-2 scope report must satisfy the drill expectation");
+  for (const ordinary of ["clear", "impaired"] as const) {
+    assert.throws(() => verifyFixtureResult(ordinary, runnerError), { message: refusal.trimEnd() });
+  }
+  for (const result of [
+    { ...runnerError, status: 1 },
+    { ...runnerError, status: "2" },
+    { ...runnerError, status: null, signal: "SIGTERM" },
+    { ...runnerError, killed: true },
+    { ...runnerError, stderr: "unexpected" },
+    { ...runnerError, stdout: '{"schemaVersion":1,"outcome":{"kind":"config-error","reason":"invalid-declaration"}}\n' },
+    { ...runnerError, stdout: runnerErrorRecord.replace('"scope"', '"unavailable"') },
+    { ...runnerError, stdout: impairedRecord },
+    { ...runnerError, stdout: passRecord },
+    { ...runnerError, stdout: '{"outcome":{"reason":"scope","kind":"runner-error"},"schemaVersion":1}\n' },
+    { ...runnerError, stdout: runnerErrorRecord.replace(":1", ": 1") },
+    { ...runnerError, stdout: runnerErrorRecord + runnerErrorRecord },
+    { ...runnerError, stdout: runnerErrorRecord.replace("\n", "\r\n") },
+    { ...runnerError, stdout: runnerErrorRecord.trimEnd() },
+    ...['"evidence":{}', '"remedy":"name-button"', '"cleanupUnconfirmed":true'].map((field) =>
+      ({ ...runnerError, stdout: runnerErrorRecord.replace('"scope"', `"scope",${field}`) })),
+  ]) assert.throws(() => verifyFixtureResult("runnerError", result), { message: refusal.trimEnd() });
   verifyFixtureResult("clear", clear);
   verifyFixtureResult("impaired", impaired);
   for (const result of [
@@ -212,12 +246,37 @@ test("documentation and Windows template specify the exact contract", async () =
     "| `readiness` | 1 | stdout only | stdout only |",
     "| `config-error` | 2 | stdout only | stderr only |",
     "| `runner-error` | 2 | stdout only | stderr only |",
-    "- template: examples/ci/workflow-fixtures.yml", proofCommand, `${proofCommand} --preflight-only`,
+    "- template: examples/ci/workflow-fixtures.yml",
     "AppReady evidence is limited to the declared task, observed semantics, and tested environment. It does not predict arbitrary agent behavior, assign a readiness score, or certify accessibility.",
   ]) assert.ok(readme.includes(required), `README is missing the contract: ${required}`);
+  const windowsCi = readme.replace(/\r\n/g, "\n").split("## Windows CI example\n")[1]?.split("\n## ")[0];
+  assert.ok(windowsCi);
+  assert.ok(windowsCi.trimStart().startsWith("This recipe was verified on an approved same-host local Windows provision only."));
+  for (const required of [
+    "not run in hosted CI, in Azure Pipelines, or on a separate runner",
+    proofLine.trimEnd(), "exact managed `runner-error` report (`scope`, child exit 2)",
+    "error also exits 2 but cannot satisfy this check", "produces no\nreadiness evidence",
+    "AppReady runner-error drill: expected runner-error (2), scope; not a readiness finding.",
+    "That wrapper exit 0 confirms the drill, not a workflow pass.",
+    "pair rejects the runner-error result", refusal.trimEnd(), "require a valid pass",
+    [`${proofCommand} --preflight-only`, "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+      proofCommand, "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+      drillCommand, "exit $LASTEXITCODE"].join("\n"),
+  ]) assert.ok(windowsCi.includes(required), `Windows CI example is missing the contract: ${required}`);
   const template = await readFile(join(root, "examples/ci/workflow-fixtures.yml"), "utf8");
-  assert.ok(template.startsWith("steps:"));
-  assert.ok(template.includes("workingDirectory: $(Build.SourcesDirectory)"));
-  assert.ok(template.replace(/\r\n/g, "\n").includes(`${proofCommand}\n      exit $LASTEXITCODE`));
+  assert.equal(template.replace(/\r\n/g, "\n"), [
+    "steps:",
+    "  - powershell: |",
+    `      ${proofCommand}`,
+    "      exit $LASTEXITCODE",
+    "    workingDirectory: $(Build.SourcesDirectory)",
+    "    displayName: Verify AppReady's bundled workflow contrast",
+    "  - powershell: |",
+    `      ${drillCommand}`,
+    "      exit $LASTEXITCODE",
+    "    workingDirectory: $(Build.SourcesDirectory)",
+    "    displayName: Verify AppReady's guarded runner-error drill",
+    "",
+  ].join("\n"));
   assert.doesNotMatch(readme + template, /tracer\.test|npm\s+(?:--prefix\s+\.\s+)?test|test\/\*|continueOnError|ExecutionPolicy/);
 });

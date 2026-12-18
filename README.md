@@ -388,8 +388,9 @@ not diagnoses of what happened outside the recorded step.
 
 ## Windows CI example
 
-For an approved local provision and replay, see the
-[Windows quickstart](#windows-quickstart).
+This recipe was verified on an approved same-host local Windows provision only.
+It was not run in hosted CI, in Azure Pipelines, or on a separate runner.
+For local provisioning and executable approval, see the [Windows quickstart](#windows-quickstart).
 
 Use an approved Windows worker with a qualifying local checkout on a fixed drive,
 the in-box Windows PowerShell, and normal temporary-directory permissions for
@@ -412,16 +413,21 @@ steps:
   - template: examples/ci/workflow-fixtures.yml
 ```
 
-Run the same proof locally from the checkout root, with the existing PowerShell policy:
+The template runs the bundled pair first and the runner-error drill as a
+separate second step. Each step immediately returns its wrapper's status with
+`exit $LASTEXITCODE`.
 
-```powershell
-powershell.exe -NoProfile -NonInteractive -File ./examples/ci/workflow-fixtures.ps1
-```
-
-For metadata only, without binding a fixture or starting a CLI child:
+Run these three commands in order from the checkout root in a Windows
+PowerShell script, with the existing PowerShell policy. Preflight checks
+metadata only: it does not bind a listener or start a workflow child.
 
 ```powershell
 powershell.exe -NoProfile -NonInteractive -File ./examples/ci/workflow-fixtures.ps1 --preflight-only
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+powershell.exe -NoProfile -NonInteractive -File ./examples/ci/workflow-fixtures.ps1
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+powershell.exe -NoProfile -NonInteractive -File ./examples/ci/workflow-fixtures.ps1 --check-runner-error
+exit $LASTEXITCODE
 ```
 
 The PowerShell entry rejects unsupported startup settings before Node starts.
@@ -431,8 +437,19 @@ clear must exit 0 with exact confirmation evidence, and impaired must exit 1
 with the step-2 missing button name finding and its unnamed-button advisory.
 After both exact reports and listener close are confirmed it prints
 `AppReady fixture proof: clear pass (0); impaired readiness (1).` and exits 0.
+The separate drill uses the same declaration and one owned loopback maintenance
+redirect. It requires the initial request and completed redirect, no follow,
+and the exact managed `runner-error` report (`scope`, child exit 2). A config
+error also exits 2 but cannot satisfy this check. The drill produces no
+readiness evidence. Only after matching the report, closing the listener and
+confirming unchanged declaration bytes does the wrapper exit 0 and print
+`AppReady runner-error drill: expected runner-error (2), scope; not a readiness finding.`
+That wrapper exit 0 confirms the drill, not a workflow pass. The bundled
+pair rejects the runner-error result.
+
 Any unexpected process status, stream, report, or teardown failure fails
-the proof. The wrapper bounds its wait for direct children; it does not
+the proof. On refusal the wrapper exits 1 with `AppReady fixture proof failed.`
+on stderr. The wrapper bounds its wait for direct children; it does not
 guarantee cleanup of the browser process tree on forced exit. For a regression
 gate on your own authorized workflow, require a valid pass, not just a
 parseable report.
