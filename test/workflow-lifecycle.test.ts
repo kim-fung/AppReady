@@ -31,14 +31,19 @@ const deadlineError = "workflow: runner error; work deadline exceeded.\n";
 const interrupted = "workflow: runner error; interrupted.\n";
 const pending = () => Promise.withResolvers<void>();
 
-function run(url: string, file: string, signal?: AbortSignal) {
+function run(url: string, file: string, signal?: AbortSignal, machine = false) {
   const streams = { stdout: "", stderr: "" };
-  const result = runCli(["workflow", url, relative(process.cwd(), file)], {
+  const result = runCli(["workflow", ...(machine ? ["--json"] : []), url, relative(process.cwd(), file)], {
     signal,
     stdout: (text) => { streams.stdout += text; },
     stderr: (text) => { streams.stderr += text; },
   }).then((code) => ({ code, ...streams }));
   return { streams, result };
+}
+
+function machineError(reason: string, cleanupUnconfirmed?: true) {
+  const outcome = { kind: "runner-error", reason, ...(cleanupUnconfirmed ? { cleanupUnconfirmed } : {}) };
+  return { code: 2, stdout: `${JSON.stringify({ schemaVersion: 1, outcome })}\n`, stderr: "" };
 }
 
 async function declaration(t: TestContext, steps: WorkflowStep[]) {
@@ -240,7 +245,7 @@ windowsTest("cancelling one held real replay closes only its context before rele
     assert.deepEqual([...closed], [interruptedContext]);
     assert.deepEqual(lateCounters, ["0"]);
     assert.deepEqual(dispatch, ["Begin"]);
-    assert.deepEqual(result, { code: 1, stdout: "", stderr: interrupted });
+    assert.deepEqual(result, { code: 2, stdout: "", stderr: interrupted });
     assert.deepEqual(other.streams, { stdout: "", stderr: "" });
     peer.release();
     assert.deepEqual(await before(other.result), { code: 0, stdout: passReport, stderr: "" });
@@ -414,7 +419,7 @@ windowsTest("mock transport loss during a pending click is sticky and emits no p
   } finally {
     mock.releaseBrowser.resolve();
   }
-  assert.deepEqual(await before(replay.result), { code: 1, stdout: "", stderr: transportError });
+  assert.deepEqual(await before(replay.result), { code: 2, stdout: "", stderr: transportError });
 });
 
 windowsTest("mock expected close notifications allow success only after owner teardown", async (t) => {
@@ -439,7 +444,7 @@ windowsTest("mock late context acquired after cancellation is disposed after set
   try {
     await before(mock.contextRequested.promise);
     controller.abort();
-    assert.deepEqual(await before(replay.result), { code: 1, stdout: "", stderr: interrupted });
+    assert.deepEqual(await before(replay.result), { code: 2, stdout: "", stderr: interrupted });
     assert.deepEqual(mock.operations, ["browser close"]);
   } finally {
     mock.releaseContext.resolve();
@@ -455,7 +460,20 @@ for (const missing of [false, true]) {
     const result = await before(run(mock.url, file).result);
     assert.deepEqual(mock.operations, missing ? ["context close", "browser close"]
       : ["Begin", "Later witness", "assert", "context close", "browser close"]);
-    assert.deepEqual(result, { code: 1, stdout: "", stderr: cleanupError });
+    assert.deepEqual(result, { code: 2, stdout: "", stderr: cleanupError });
+  });
+
+  windowsTest(`machine workflow withholds candidate ${missing ? "finding" : "pass"} through unconfirmed cleanup`, async (t) => {
+    const file = await declaration(t, [first, confirm]);
+    const mock = installLifecycleDouble(t, { missing, failCleanup: true, gateBrowserClose: true });
+    const replay = run(mock.url, file, undefined, true);
+    try {
+      await before(mock.closingBrowser.promise);
+      assert.deepEqual(replay.streams, { stdout: "", stderr: "" });
+    } finally {
+      mock.releaseBrowser.resolve();
+    }
+    assert.deepEqual(await before(replay.result), machineError("cleanup"));
   });
 
   windowsTest(`expired work still classifies scope during held cleanup of a ${missing ? "finding" : "pass"}`, async (t) => {
@@ -478,7 +496,7 @@ for (const missing of [false, true]) {
     } finally {
       mock.finishClose.resolve();
     }
-    assert.deepEqual(await before(replay.result), { code: 1, stdout: "",
+    assert.deepEqual(await before(replay.result), { code: 2, stdout: "",
       stderr: "workflow: runner error; page or intercepted request left the declared scope.\n" });
   });
 }
@@ -486,8 +504,15 @@ for (const missing of [false, true]) {
 windowsTest("mock operation failure retains its diagnostic when both owned closes fail", async (t) => {
   const file = await declaration(t, [first, confirm]);
   const mock = installLifecycleDouble(t, { failRead: true, failCleanup: true, scopeDuringContextClose: true });
-  assert.deepEqual(await before(run(mock.url, file).result), { code: 1, stdout: "",
+  assert.deepEqual(await before(run(mock.url, file).result), { code: 2, stdout: "",
     stderr: "workflow: runner error; action or observation unavailable. Browser cleanup could not be confirmed.\n" });
+  assert.deepEqual(mock.operations, ["Begin", "assert", "context close", "browser close"]);
+});
+
+windowsTest("machine workflow retains its first fault with only the secondary cleanup fact", async (t) => {
+  const file = await declaration(t, [first, confirm]);
+  const mock = installLifecycleDouble(t, { failRead: true, failCleanup: true, scopeDuringContextClose: true });
+  assert.deepEqual(await before(run(mock.url, file, undefined, true).result), machineError("action", true));
   assert.deepEqual(mock.operations, ["Begin", "assert", "context close", "browser close"]);
 });
 
@@ -496,7 +521,7 @@ windowsTest("mock expiry of the shared work deadline stops replay with the fixed
   const mock = installLifecycleDouble(t, { expireWork: true });
   const result = await before(run(mock.url, file).result);
   assert.deepEqual(mock.operations, ["Begin", "context close", "browser close"]);
-  assert.deepEqual(result, { code: 1, stdout: "", stderr: deadlineError });
+  assert.deepEqual(result, { code: 2, stdout: "", stderr: deadlineError });
 });
 
 windowsTest("a late mocked scope event during teardown suppresses a confirmed candidate", async (t) => {
@@ -504,14 +529,14 @@ windowsTest("a late mocked scope event during teardown suppresses a confirmed ca
   const mock = installLifecycleDouble(t, { lateScope: true });
   const result = await before(run(mock.url, file).result);
   assert.deepEqual(mock.operations, ["Begin", "Later witness", "assert", "context close", "browser close"]);
-  assert.deepEqual(result, { code: 1, stdout: "",
+  assert.deepEqual(result, { code: 2, stdout: "",
     stderr: "workflow: runner error; page or intercepted request left the declared scope.\n" });
 });
 
 windowsTest("mock browser loss during session detach is still premature until owner browser close", async (t) => {
   const file = await declaration(t, [first, confirm]);
   const mock = installLifecycleDouble(t, { disconnectDuringDetach: true });
-  assert.deepEqual(await before(run(mock.url, file).result), { code: 1, stdout: "", stderr: transportError });
+  assert.deepEqual(await before(run(mock.url, file).result), { code: 2, stdout: "", stderr: transportError });
   assert.deepEqual(mock.operations, ["Begin", "assert", "context close", "browser close"]);
 });
 
@@ -519,7 +544,7 @@ windowsTest("a strict read rejection is operational, redacted, and prevents late
   const file = await declaration(t, [first, confirm, later, confirm]);
   const mock = installLifecycleDouble(t, { failRead: true });
   assert.deepEqual(await before(run(mock.url, file).result), {
-    code: 1, stdout: "", stderr: "workflow: runner error; action or observation unavailable.\n",
+    code: 2, stdout: "", stderr: "workflow: runner error; action or observation unavailable.\n",
   });
   assert.deepEqual(mock.operations, ["Begin", "assert", "context close", "browser close"]);
 });
@@ -533,7 +558,7 @@ for (const [label, options] of [
   windowsTest(`confirmation rejects a mocked ${label} without a verdict`, async (t) => {
     const file = await declaration(t, [first, confirm, later, confirm]);
     const mock = installLifecycleDouble(t, options);
-    assert.deepEqual(await before(run(mock.url, file).result), { code: 1, stdout: "",
+    assert.deepEqual(await before(run(mock.url, file).result), { code: 2, stdout: "",
       stderr: "workflow: runner error; action or observation unavailable.\n" });
     assert.deepEqual(mock.operations, "wrongWorld" in options
       ? ["Begin", "context close", "browser close"] : ["Begin", "assert", "context close", "browser close"]);

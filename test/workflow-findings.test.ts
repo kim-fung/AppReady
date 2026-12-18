@@ -84,7 +84,8 @@ async function fixture(t: TestContext, content: string) {
   return `http://127.0.0.1:${address.port}/${locationMark}?note=${locationMark}`;
 }
 
-async function exercise(t: TestContext, content: string, steps: WorkflowStep[], settleFirstControl?: "textarea" | "input") {
+async function exercise(t: TestContext, content: string, steps: WorkflowStep[],
+  settleFirstControl?: "textarea" | "input", machine = false) {
   const url = await fixture(t, content);
   const dir = await mkdtemp(join(process.cwd(), ".appready-findings-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -119,7 +120,7 @@ async function exercise(t: TestContext, content: string, steps: WorkflowStep[], 
   });
   let stdout = "";
   let stderr = "";
-  const code = await runCli(["workflow", url, relative(process.cwd(), file)], {
+  const code = await runCli(["workflow", ...(machine ? ["--json"] : []), url, relative(process.cwd(), file)], {
     stdout: (text) => { stdout += text; }, stderr: (text) => { stderr += text; },
   });
   for (const sentinel of [locationMark, targetName, targetName.toLowerCase(), value, expected, file]) {
@@ -275,12 +276,40 @@ windowsTest("fill stays on the checked control when normal input handling moves 
 
 windowsTest("a sole non-actionable exact textbox is an operational error", { timeout: 25_000 }, async (t) => {
   const result = await exercise(t, `<input readonly aria-label="${targetName}">`, [fill, later, confirm], "input");
-  assert.equal(result.code, 1);
+  assert.equal(result.code, 2);
   assert.equal(result.stdout, "");
   assert.match(result.stderr, /^workflow: runner error;/);
   assert.equal(result.witness.events, "0,0,0,0");
   assert.equal(result.witness.value, "");
 });
+
+for (const [label, html, step, outcome] of [
+  ["missing control", "", { action: "click", name: targetName }, {
+    kind: "readiness", reason: "missing-control", remedy: "name-button",
+    evidence: { step: 1, action: "click", role: "button", criterion: "exact-accessible-name", observed: "zero" },
+  }],
+  ["ambiguous control", `<button>${targetName}</button><button>${targetName}</button>`,
+    { action: "click", name: targetName }, {
+      kind: "readiness", reason: "ambiguous-control", remedy: "disambiguate-control",
+      evidence: { step: 1, action: "click", role: "button", criterion: "exact-accessible-name", observed: "multiple" },
+    }],
+  ["unsupported textbox", nonNative, fill, {
+    kind: "readiness", reason: "missing-control", remedy: "use-native-textbox",
+    evidence: { step: 1, action: "fill", role: "textbox", criterion: "supported-native-textbox", observed: "zero" },
+  }],
+  ["unavailable confirmation", `<p hidden>${expected}</p>`, confirm, {
+    kind: "readiness", reason: "unavailable-confirmation", remedy: "show-confirmation",
+    evidence: { step: 1, action: "assertText", criterion: "exact-visible-text", observed: "zero" },
+  }],
+] as const) {
+  windowsTest(`machine workflow emits only scoped evidence for ${label}`, { timeout: 25_000 }, async (t) => {
+    const result = await exercise(t, html, [step, later, confirm], undefined, true);
+    assert.equal(result.code, 1);
+    assert.equal(result.stderr, "");
+    assert.deepEqual(JSON.parse(result.stdout), { schemaVersion: 1, outcome });
+    assert.equal(result.witness.events, "0,0,0,0");
+  });
+}
 
 for (const [label, html, bucket] of [
   ["hidden", `<p hidden>${expected}</p>`, "zero exact matches"],

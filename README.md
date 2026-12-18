@@ -3,18 +3,16 @@ Evidence-backed compatibility testing for AI agents using applications.
 
 ## Local use
 
-Use Node `>=24.12.0 <25`, the reviewed `playwright@1.65.2` lockfile, and
-Playwright's pinned Chromium headless build `159.0.8154.6` (revision `1255`).
-Have the setup owner verify and provision these exact dependencies before running
-the commands. If the browser cache is outside the default location, set
-`PLAYWRIGHT_BROWSERS_PATH` to the approved cache. Chromium must be able to launch
-with its sandbox enabled.
+Use the approved Windows setup in [Windows CI example](#windows-ci-example).
+Run its `--preflight-only` command before the following standalone live examples
+and keep the same approved environment for the fixture server and CLI commands.
+Metadata checks do not prove launch readiness. If preflight refuses the
+environment, stop and have the setup owner verify the worker.
 
 ```shell
 node fixtures/server.ts
 node src/cli.ts inspect "<printed clear URL>"
 node src/cli.ts compare
-npm --prefix . test
 ```
 
 Keep the fixture server running in one terminal while inspecting its URL from
@@ -134,18 +132,106 @@ fixture the separately observed unnamed button is advisory, never a fallback
 target. The workflow report does not echo the target, file path, declared
 strings, raw observed text, or engine diagnostics.
 
-Configuration errors (target, file, declaration) and operational errors go to
-stderr, not into a readiness verdict. Operational diagnostics distinguish
+In text mode, configuration errors (target, file, declaration) and operational
+errors go to stderr, not into a readiness verdict. Operational diagnostics distinguish
 startup unavailability, scope, browser/transport, action/observation,
 interruption, work deadline, and unconfirmed cleanup. If work and cleanup both
 fail, the operational diagnostic includes both. Teardown never forwards
 additional requests and still monitors observed scope changes. A pass or finding
 is emitted only after the owner has confirmed teardown. Repeatability is from
 fresh contexts; it does not make arbitrary application actions idempotent.
-These results apply only to the declared task and tested environment; they
-are not a readiness score, agent success prediction, or accessibility certification.
+
+## Workflow JSON and exit status
+
+```shell
+node src/cli.ts workflow <url> <file>
+node src/cli.ts workflow --json <url> <file>
+```
+
+Replace `<url>` and `<file>` with the authorized URL and relative declaration
+path (quote operands as needed). Only `--json` immediately after `workflow`
+opts in. These statuses apply to `workflow`, not `inspect` or `compare`.
+
+| Outcome | Exit | JSON output | Text output |
+|---|---|---|---|
+| `pass` | 0 | stdout only | stdout only |
+| `readiness` | 1 | stdout only | stdout only |
+| `config-error` | 2 | stdout only | stderr only |
+| `runner-error` | 2 | stdout only | stderr only |
+
+JSON mode emits exactly one compact record followed by LF and no CLI stderr for
+an AppReady-managed invocation. This contract starts when AppReady runs; it
+cannot cover failed OS/Node startup, forced exit, or a broken output pipe. The
+top-level keys are `schemaVersion` (the number `1`) and `outcome`. The report's
+`schemaVersion` is separate from the input declaration's `version`.
+
+| `outcome.kind` | Other fields |
+|---|---|
+| `pass` | `evidence` contains only `criterion: "exact-visible-text"` for the completed confirmation. |
+| `readiness` | `reason`, `remedy`, and `evidence` with one-based `step`, `action`, `criterion`, and `observed` (`zero` or `multiple`). `fill` and `click` also have `role` (`textbox` and `button`, respectively). Only a zero-match click can carry the independently observed advisory `oneUnnamedButton: true`. `assertText` has no `role` or advisory. |
+| `config-error` | `reason`: `target` (invalid invocation or URL), `file` (declaration admission or read failed), or `schema` (invalid declaration). No evidence. |
+| `runner-error` | `reason`: `interrupted`, `unavailable` (managed startup/runtime refusal), `scope`, `transport`, `action` (action or observation unavailable), `deadline`, `cleanup`, `credentials` (policy could not be preserved), or `response` (buffered response unavailable/unsupported). No evidence. Optional `cleanupUnconfirmed: true` means cleanup also failed after a primary fault. |
+
+`missing-control` with `exact-accessible-name` means zero exact matches:
+`name-button` or `name-textbox` asks you to expose the declared accessible name.
+`missing-control` with `supported-native-textbox` and `use-native-textbox`
+asks for a supported native textbox. `ambiguous-control` with
+`disambiguate-control` means multiple exact matches: name the intended control
+uniquely. `unavailable-confirmation` with `exact-visible-text` and
+`show-confirmation` asks for one visible exact match. These are scoped findings,
+not diagnoses of what happened outside the recorded step.
+
+## Windows CI example
+
+Use an approved Windows worker with a qualifying local checkout on a fixed drive,
+the in-box Windows PowerShell, and normal temporary-directory permissions for
+the native file helper. Have the setup owner provision Node `>=24.12.0 <25`,
+the reviewed lockfile and approved offline `playwright` and `playwright-core`
+`1.65.2` in project `node_modules` (ordinary or junction-backed), and pinned
+Chromium headless shell `159.0.8154.6` (revision `1255`). Chromium must launch
+with its sandbox enabled. Trusted provisioning sets
+`APPREADY_APPROVED_BROWSER_CACHE` to the independently approved absolute local
+cache root. If using a non-default cache, set job-scoped
+`PLAYWRIGHT_BROWSERS_PATH` to select that same approved root; selection does
+not confer approval. Unsupported inherited settings block the proof.
+
+After checkout and provisioning, include the Azure Pipelines steps template
+in the approved Windows job. Set an outer job timeout (for example
+`timeoutInMinutes: 5`) on that job.
+
+```yaml
+steps:
+  - template: examples/ci/workflow-fixtures.yml
+```
+
+Run the same proof locally from the checkout root, with the existing PowerShell policy:
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -File ./examples/ci/workflow-fixtures.ps1
+```
+
+For metadata only, without binding a fixture or starting a CLI child:
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -File ./examples/ci/workflow-fixtures.ps1 --preflight-only
+```
+
+The PowerShell entry rejects unsupported startup settings before Node starts.
+A direct Node invocation does not provide that guarantee. The proof uses
+the same declaration and separate guarded subprocesses on bundled loopback:
+clear must exit 0 with exact confirmation evidence, and impaired must exit 1
+with the step-2 missing button name finding and its unnamed-button advisory.
+After both exact reports and listener close are confirmed it prints
+`AppReady fixture proof: clear pass (0); impaired readiness (1).` and exits 0.
+Any unexpected process status, stream, report, or teardown failure fails
+the proof. The wrapper bounds its wait for direct children; it does not
+guarantee cleanup of the browser process tree on forced exit. For a regression
+gate on your own authorized workflow, require a valid pass, not just a
+parseable report.
 
 ## Scope and evidence
+
+AppReady evidence is limited to the declared task, observed semantics, and tested environment. It does not predict arbitrary agent behavior, assign a readiness score, or certify accessibility.
 
 Use AppReady only with applications you control or have permission to inspect.
 AppReady takes one Chromium accessibility observation of the main document

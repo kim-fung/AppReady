@@ -93,6 +93,73 @@ function renderWorkflowResult(result: WorkflowResult): string {
   }
 }
 
+type WorkflowFinding = Extract<WorkflowResult, { kind: "readiness" }>;
+type ControlFinding = Exclude<WorkflowFinding, { action: "assertText" }>;
+type WorkflowConfigReason = Extract<WorkflowResult, { kind: "config-error" }>["reason"];
+type WorkflowRunnerReason = Extract<WorkflowResult, { kind: "runner-error" }>["reason"];
+
+type WorkflowReportV1 = {
+  schemaVersion: 1;
+  outcome:
+    | { kind: "pass"; evidence: { criterion: "exact-visible-text" } }
+    | { kind: "config-error"; reason: WorkflowConfigReason }
+    | { kind: "runner-error"; reason: WorkflowRunnerReason; cleanupUnconfirmed?: true }
+    | { kind: "readiness"; reason: "unavailable-confirmation"; remedy: "show-confirmation";
+        evidence: { step: number; action: "assertText"; criterion: "exact-visible-text"; observed: "zero" | "multiple" } }
+    | { kind: "readiness"; reason: ControlFinding["reason"]; remedy: ControlFinding["remedy"];
+        evidence: { step: number; action: ControlFinding["action"]; role: ControlFinding["role"];
+          criterion: ControlFinding["criterion"]; observed: ControlFinding["observed"]; oneUnnamedButton?: true } };
+};
+
+function workflowOutcome(result: WorkflowResult): WorkflowReportV1["outcome"] {
+  switch (result.kind) {
+    case "pass":
+      return { kind: "pass", evidence: { criterion: "exact-visible-text" } };
+    case "config-error":
+      return { kind: "config-error", reason: result.reason };
+    case "runner-error": {
+      const outcome: Extract<WorkflowReportV1["outcome"], { kind: "runner-error" }> = {
+        kind: "runner-error", reason: result.reason,
+      };
+      if (result.cleanupUnconfirmed === true) outcome.cleanupUnconfirmed = true;
+      return outcome;
+    }
+    case "readiness": {
+      if (result.action === "assertText") {
+        return {
+          kind: "readiness", reason: result.reason, remedy: result.remedy,
+          evidence: { step: result.step, action: result.action, criterion: result.criterion, observed: result.observed },
+        };
+      }
+      const evidence: Extract<WorkflowReportV1["outcome"], { reason: ControlFinding["reason"] }>["evidence"] = {
+        step: result.step, action: result.action, role: result.role, criterion: result.criterion, observed: result.observed,
+      };
+      if (result.action === "click" && result.observed === "zero" && result.oneUnnamedButton === true) {
+        evidence.oneUnnamedButton = true;
+      }
+      return { kind: "readiness", reason: result.reason, remedy: result.remedy, evidence };
+    }
+  }
+}
+
+function workflowExitCode(result: WorkflowResult): 0 | 1 | 2 {
+  switch (result.kind) {
+    case "pass": return 0;
+    case "readiness": return 1;
+    case "config-error":
+    case "runner-error": return 2;
+  }
+}
+
+function isWorkflowJson(args: readonly string[]): boolean {
+  return args[0] === "workflow" && args[1] === "--json";
+}
+
+function writeWorkflowJson(result: WorkflowResult, stdout: (text: string) => void): void {
+  const report: WorkflowReportV1 = { schemaVersion: 1, outcome: workflowOutcome(result) };
+  stdout(`${JSON.stringify(report)}\n`);
+}
+
 async function workflowCommand(args: string[], signal?: AbortSignal): Promise<WorkflowResult> {
   if (signal?.aborted) return { kind: "runner-error", reason: "interrupted" };
   let target: URL;
@@ -124,16 +191,14 @@ export async function runCli(args: string[], options: CliOptions = {}): Promise<
   const stdout = options.stdout ?? ((text) => process.stdout.write(text));
   const stderr = options.stderr ?? ((text) => process.stderr.write(text));
   if (args[0] === "workflow") {
-    const candidate = await workflowCommand(args, options.signal);
+    const machine = isWorkflowJson(args);
+    const candidate = await workflowCommand(machine ? [args[0], ...args.slice(2)] : args, options.signal);
     const result = options.signal?.aborted && candidate.kind !== "runner-error"
       ? { kind: "runner-error", reason: "interrupted" } as const : candidate;
-    const report = renderWorkflowResult(result);
-    if (result.kind === "config-error" || result.kind === "runner-error") {
-      stderr(report);
-      return 1;
-    }
-    stdout(report);
-    return result.kind === "pass" ? 0 : 1;
+    if (machine) writeWorkflowJson(result, stdout);
+    else if (result.kind === "config-error" || result.kind === "runner-error") stderr(renderWorkflowResult(result));
+    else stdout(renderWorkflowResult(result));
+    return workflowExitCode(result);
   }
   if (args[0] === "compare") {
     if (args.length !== 1) {
@@ -173,25 +238,44 @@ export async function runCli(args: string[], options: CliOptions = {}): Promise<
 }
 
 async function main(): Promise<number> {
+  const args = process.argv.slice(2);
+  function refuseStartup(diagnostic: string): number {
+    if (args[0] !== "workflow") {
+      process.stderr.write(diagnostic);
+      return 1;
+    }
+    const result = { kind: "runner-error", reason: "unavailable" } as const;
+    if (isWorkflowJson(args)) writeWorkflowJson(result, (text) => process.stdout.write(text));
+    else process.stderr.write(diagnostic);
+    return workflowExitCode(result);
+  }
+
   // Playwright can configure raw logging while it is being imported. Keep the
   // static import graph Playwright-free; even invalid commands must pass here first.
   const diagnostics = ["DEBUG", "DEBUG_FILE", "NODE_DEBUG", ...["PWDEBUG", "PWDEBUGIMPL"].flatMap((key) => [
     key, `npm_config_${key.toLowerCase()}`, `npm_package_config_${key.toLowerCase()}`,
   ])];
   if (diagnostics.some((key) => process.env[key])) {
-    process.stderr.write("appready: inherited diagnostics are not supported\n");
-    return 1;
+    return refuseStartup("appready: inherited diagnostics are not supported\n");
   }
   if (process.env.SELENIUM_REMOTE_URL) {
-    process.stderr.write("appready: remote Chromium is not supported\n");
-    return 1;
+    return refuseStartup("appready: remote Chromium is not supported\n");
+  }
+  if (isWorkflowJson(args)) {
+    // Match pinned Playwright: the first defined value wins, even if empty.
+    const skipHostValidation = process.env.PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS ??
+      process.env.npm_config_playwright_skip_validate_host_requirements ??
+      process.env.npm_package_config_playwright_skip_validate_host_requirements;
+    if (skipHostValidation && skipHostValidation !== "false" && skipHostValidation !== "0") {
+      return refuseStartup("appready: skipping Chromium host requirements validation is not supported\n");
+    }
   }
   const controller = new AbortController();
   const stop = () => controller.abort();
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
   try {
-    return await runCli(process.argv.slice(2), { signal: controller.signal });
+    return await runCli(args, { signal: controller.signal });
   } finally {
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);

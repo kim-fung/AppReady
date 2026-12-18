@@ -178,7 +178,7 @@ for (const scenario of [
     const code = await runCli(["workflow", target, relative(process.cwd(), file)], {
       stdout: (text) => { stdout += text; }, stderr: (text) => { stderr += text; },
     });
-    assert.equal(code, 1);
+    assert.equal(code, 2);
     assert.equal(stdout, "");
     assert.deepEqual(witness.dispatch, scenario === "initial redirect" || scenario === "initial buffering failure" ? [] : [start]);
     if (scenario === "blank page") assert.equal(witness.extraPageClosed(), true);

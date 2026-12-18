@@ -1,0 +1,6 @@
+steps:
+  - powershell: |
+      powershell.exe -NoProfile -NonInteractive -File ./examples/ci/workflow-fixtures.ps1
+      exit $LASTEXITCODE
+    workingDirectory: $(Build.SourcesDirectory)
+    displayName: Verify AppReady's bundled workflow contrast

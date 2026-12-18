@@ -92,8 +92,17 @@ windowsTest("admission accepts exact byte, step and text boundaries and empty fi
 // Synchronous resolver hook runs before Playwright can load, marking import
 // attempts independently of stderr. It only substitutes local unavailability.
 const preload = `data:text/javascript,${encodeURIComponent(`
-  import { registerHooks } from "node:module";
+  import { registerHooks, syncBuiltinESMExports } from "node:module";
+  import childProcess from "node:child_process";
   import { writeFileSync } from "node:fs";
+  if (process.env.APPREADY_TEST_ADMISSION_MARKER) {
+    const spawn = childProcess.spawn;
+    childProcess.spawn = (...args) => {
+      writeFileSync(process.env.APPREADY_TEST_ADMISSION_MARKER, "attempted");
+      return spawn(...args);
+    };
+    syncBuiltinESMExports();
+  }
   registerHooks({
     resolve(specifier, context, next) {
       if (specifier === "playwright") {
@@ -105,10 +114,10 @@ const preload = `data:text/javascript,${encodeURIComponent(`
   });
 `)}`;
 
-async function invoke(args: string[], marker: string) {
+async function invoke(args: string[], marker: string, extraEnv: NodeJS.ProcessEnv = {}) {
   const promise = exec(process.execPath, ["--import", preload, cli, "workflow", ...args], {
     timeout: 8_000, cwd: dirname(marker),
-    env: { ...process.env, APPREADY_TEST_IMPORT_MARKER: marker },
+    env: { ...process.env, APPREADY_TEST_IMPORT_MARKER: marker, ...extraEnv },
   });
   const result = await promise.then(
     ({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
@@ -123,7 +132,7 @@ async function invoke(args: string[], marker: string) {
   return result;
 }
 
-windowsTest("standalone invalid workflow input gives fixed next actions before browser import", { timeout: 75_000 }, async (t) => {
+async function admissionProbe(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "appready-preflight-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   let requests = 0;
@@ -144,17 +153,22 @@ windowsTest("standalone invalid workflow input gives fixed next actions before b
   const input = basename(path);
   const markerName = "runtime-import";
   const marker = join(dir, markerName);
+  return { dir, target, path, input, markerName, marker, requestCount: () => requests };
+}
+
+windowsTest("standalone invalid workflow input gives fixed next actions before browser import", { timeout: 75_000 }, async (t) => {
+  const { dir, target, path, input, marker, markerName, requestCount } = await admissionProbe(t);
   async function check(args: string[], stderr: string, label: string) {
     const result = await invoke(args, marker);
     assert.ok(!(await readdir(dir)).includes(markerName), label);
-    assert.equal(requests, 0, label);
-    assert.deepEqual(result, { code: 1, stdout: "", stderr }, label);
+    assert.equal(requestCount(), 0, label);
+    assert.deepEqual(result, { code: 2, stdout: "", stderr }, label);
   }
 
   await writeFile(path, valid);
-  assert.deepEqual(await invoke([target, input], marker), { code: 1, stdout: "", stderr: unavailable });
+  assert.deepEqual(await invoke([target, input], marker), { code: 2, stdout: "", stderr: unavailable });
   assert.ok((await readdir(dir)).includes(markerName), "valid admission must reach the runtime resolver hook");
-  assert.equal(requests, 0);
+  assert.equal(requestCount(), 0);
   await unlink(marker);
 
   await writeFile(path, source([fill, click, { action: "assertText", text: false }]));
@@ -162,6 +176,7 @@ windowsTest("standalone invalid workflow input gives fixed next actions before b
   await writeFile(path, valid);
   await check([], untargeted, "missing arguments");
   await check([target, input, "--extra"], untargeted, "trailing option");
+  await check([target, input, "--json"], untargeted, "trailing-only JSON option stays text");
   await check([target.replace("http:", "ftp:"), input], untargeted, "not HTTP(S)");
   await check([target.replace("127.0.0.1", "demo-user@127.0.0.1"), input], untargeted, "credentialed URL");
   await check([target, path], unreadable, "absolute spelling of existing file");
@@ -179,6 +194,83 @@ windowsTest("standalone invalid workflow input gives fixed next actions before b
     await writeFile(path, malformed);
     await check([target, input], badSchema, label);
   }
+});
+
+const machineError = (kind: string, reason: string) => ({
+  code: 2, stdout: `${JSON.stringify({ schemaVersion: 1, outcome: { kind, reason } })}\n`, stderr: "",
+});
+
+windowsTest("machine workflow distinguishes malformed argv, file, schema and runtime errors", { timeout: 30_000 }, async (t) => {
+  const { dir, target, path, input, marker, markerName, requestCount } = await admissionProbe(t);
+  await writeFile(path, "{");
+  for (const [args, reason] of [
+    [[], "target"], [[target], "target"], [[target, input, "--json"], "target"],
+    [[target.replace("http:", "ftp:"), input], "target"],
+    [[target, `missing-${input}`], "file"], [[target, path], "file"], [[target, input], "schema"],
+  ] as const) {
+    assert.deepEqual(await invoke(["--json", ...args], marker), machineError("config-error", reason));
+    assert.ok(!(await readdir(dir)).includes(markerName));
+    assert.equal(requestCount(), 0);
+  }
+  await writeFile(path, valid);
+  assert.deepEqual(await invoke(["--json", target, input], marker), machineError("runner-error", "unavailable"));
+  assert.ok((await readdir(dir)).includes(markerName));
+  assert.equal(requestCount(), 0);
+});
+
+windowsTest("managed workflow startup refusals are fixed and precede admission", { timeout: 30_000 }, async (t) => {
+  const { dir, target, path, input, marker, requestCount } = await admissionProbe(t);
+  await writeFile(path, valid);
+  const diagnostic = "appready: inherited diagnostics are not supported\n";
+  const remote = "appready: remote Chromium is not supported\n";
+  const probe = "appready-unused-category";
+  const cases: [NodeJS.ProcessEnv, string][] = [
+    [{ DEBUG: probe }, diagnostic],
+    [{ DEBUG_FILE: join(dir, "unused.log") }, diagnostic],
+    [{ NODE_DEBUG: probe }, diagnostic],
+    [{ PWDEBUG: "1" }, diagnostic],
+    [{ PWDEBUGIMPL: "1" }, diagnostic],
+    [{ npm_config_pwdebug: "1" }, diagnostic],
+    [{ npm_package_config_pwdebugimpl: "1" }, diagnostic],
+    [{ SELENIUM_REMOTE_URL: probe }, remote],
+    [{ DEBUG: probe, SELENIUM_REMOTE_URL: probe }, diagnostic],
+  ];
+  for (const [settings, stderr] of cases) {
+    const env = { ...settings, APPREADY_TEST_ADMISSION_MARKER: join(dir, "native-admission") };
+    assert.deepEqual(await invoke([target, input], marker, env), { code: 2, stdout: "", stderr });
+    assert.deepEqual(await invoke(["--json", target, input], marker, env), machineError("runner-error", "unavailable"));
+    assert.deepEqual(await readdir(dir), [input]);
+    assert.equal(requestCount(), 0);
+  }
+  assert.deepEqual(await invoke(["--json"], marker, { DEBUG: probe }), machineError("runner-error", "unavailable"));
+});
+
+windowsTest("JSON startup refuses effective host-validation skips before admission", { timeout: 30_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "appready-preflight-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const marker = join(dir, "runtime-import");
+  const env = { APPREADY_TEST_ADMISSION_MARKER: join(dir, "native-admission") };
+  for (const settings of [
+    { PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS: "1", npm_config_playwright_skip_validate_host_requirements: "0" },
+    { npm_config_playwright_skip_validate_host_requirements: "TRUE", npm_package_config_playwright_skip_validate_host_requirements: "false" },
+    { npm_package_config_playwright_skip_validate_host_requirements: "enabled" },
+  ]) {
+    assert.deepEqual(
+      await invoke(["--json", "http://127.0.0.1:1/", `${sentinels.path}.json`], marker, { ...env, ...settings }),
+      machineError("runner-error", "unavailable"),
+    );
+    assert.deepEqual(await readdir(dir), []);
+  }
+  for (const settings of [
+    { PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS: "", npm_config_playwright_skip_validate_host_requirements: "1" },
+    { PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS: "false", npm_config_playwright_skip_validate_host_requirements: "1" },
+    { npm_config_playwright_skip_validate_host_requirements: "0", npm_package_config_playwright_skip_validate_host_requirements: "1" },
+  ]) {
+    assert.deepEqual(await invoke(["--json"], marker, settings), machineError("config-error", "target"));
+  }
+  assert.deepEqual(await invoke([], marker, { PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS: "1" }),
+    { code: 2, stdout: "", stderr: untargeted });
+  assert.deepEqual(await readdir(dir), []);
 });
 
 windowsTest("native admission rejects local junction and hard-link indirection within a temporary cwd subtree", async (t) => {
@@ -284,7 +376,7 @@ for (const interrupted of [true, false]) {
     });
     assert.equal(mock.spawn.mock.callCount(), 1);
     controller.abort(new Error(sentinels.exception));
-    assert.equal(await result, 1);
+    assert.equal(await result, 2);
     assert.equal(stdout, "");
     assert.equal(stderr, interrupted ? "workflow: runner error; interrupted.\n" : unreadable);
     assert.equal(mock.child.kill.mock.callCount(), 1);
@@ -303,7 +395,13 @@ test("cancelled admission stays an interruption, never a configuration or readin
   const signal = AbortSignal.abort(new Error(sentinels.exception));
   assert.equal(await runCli(["workflow"], {
     signal, stdout: (text) => stdout.push(text), stderr: (text) => stderr.push(text),
-  }), 1);
+  }), 2);
   assert.deepEqual(stdout, []);
   assert.deepEqual(stderr, ["workflow: runner error; interrupted.\n"]);
+  stderr.length = 0;
+  assert.equal(await runCli(["workflow", "--json"], {
+    signal, stdout: (text) => stdout.push(text), stderr: (text) => stderr.push(text),
+  }), 2);
+  assert.deepEqual(stdout, [machineError("runner-error", "interrupted").stdout]);
+  assert.deepEqual(stderr, []);
 });
